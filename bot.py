@@ -14,7 +14,7 @@ import textwrap
 import hashlib
 
 # ========== КОНФИГ ==========
-BOT_VERSION = "video-stories-v20-link-choice-20261130"
+BOT_VERSION = "video-stories-v21-auto-news-no-link-20261130"
 
 API_TOKEN = os.getenv("BOT_TOKEN")
 if not API_TOKEN:
@@ -1313,16 +1313,16 @@ async def process_auto_story(message: types.Message):
                     output_path = f"story_{key}_{template}_{theme}.mp4"
                     await asyncio.to_thread(
                         generate_video_story, media_path, title, content,
-                        None, [], theme, output_path, template
+                        "НОВОСТИ" if template == "classic" else None, [], theme, output_path, template, False
                     )
                     with open(output_path, "rb") as video_file:
                         await bot.send_video(chat_id=destination, video=video_file,
                                              caption=caption, supports_streaming=True)
                 else:
                     if template == "insta":
-                        output_path = await generate_story_insta(media_path, title, content, theme=theme)
+                        output_path = await generate_story_insta(media_path, title, content, theme=theme, reserve_link=False)
                     else:
-                        output_path = await generate_story_classic(media_path, title, content, None, [], theme=theme)
+                        output_path = await generate_story_classic(media_path, title, content, "НОВОСТИ", [], theme=theme, reserve_link=False)
                     with open(output_path, "rb") as photo_file:
                         await bot.send_photo(chat_id=destination, photo=photo_file, caption=caption)
                 logging.info("✅ Автосторис %s/%s: %s", source_id, message.message_id, label)
