@@ -496,7 +496,8 @@ def split_content_blocks(content: str):
     return blocks
 
 
-async def generate_story_insta(photo_path, title, content, theme="dark", reserve_link=True):
+async def generate_story_insta(photo_path, title, content, theme="dark", reserve_link=True, raised=False):
+    photo_height = I_PHOTO_HEIGHT - (round(IH * 0.05) if raised else 0)
     if theme == "dark":
         bg_color, text_color, plate_color, title_text_color = 'black', 'white', 'white', 'black'
         placeholder_bg, placeholder_outline, placeholder_text = '#111111', '#333333', '#666666'
@@ -510,16 +511,16 @@ async def generate_story_insta(photo_path, title, content, theme="dark", reserve
     try:
         if photo_path and os.path.exists(photo_path):
             photo = Image.open(photo_path).convert("RGB")
-            photo = fit_photo(photo, I_PHOTO_WIDTH, I_PHOTO_HEIGHT)
+            photo = fit_photo(photo, I_PHOTO_WIDTH, photo_height)
             photo = apply_photo_effect(photo)
             canvas.paste(photo, (I_PHOTO_LEFT, I_PHOTO_TOP))
         else:
             raise FileNotFoundError(photo_path)
     except Exception as e:
         logging.error(f"❌ Фото: {e}")
-        draw.rectangle([I_PHOTO_LEFT, I_PHOTO_TOP, I_PHOTO_LEFT + I_PHOTO_WIDTH, I_PHOTO_TOP + I_PHOTO_HEIGHT],
+        draw.rectangle([I_PHOTO_LEFT, I_PHOTO_TOP, I_PHOTO_LEFT + I_PHOTO_WIDTH, I_PHOTO_TOP + photo_height],
                        fill=placeholder_bg, outline=placeholder_outline, width=2)
-        draw.text((IW // 2 - 50, I_PHOTO_HEIGHT // 2 - 10), "📷 ФОТО",
+        draw.text((IW // 2 - 50, photo_height // 2 - 10), "📷 ФОТО",
                   font=load_font(28, 'black'), fill=placeholder_text)
 
     max_width = IW - 2 * I_MARGIN_X
@@ -560,7 +561,7 @@ async def generate_story_insta(photo_path, title, content, theme="dark", reserve
     lb = draw.textbbox((0, 0), "A", font=title_font)
     lh = lb[3] - lb[1]
     plate_h = lh + 2 * I_TITLE_PLATE_PAD_Y
-    cur_y = I_TITLE_TOP
+    cur_y = I_TITLE_TOP - (I_PHOTO_HEIGHT - photo_height)
     max_plate_w = 0
 
     for line in title_lines:
@@ -612,7 +613,7 @@ async def generate_story_insta(photo_path, title, content, theme="dark", reserve
     # ограничиваем верхнюю границу шрифта текста так,
     # чтобы он был минимум на 2pt меньше заголовка.
     text_font_max_allowed = max(I_TEXT_FONT_MIN, title_font_size - 2)
-    text_font_start = min(I_TEXT_FONT_MAX, text_font_max_allowed)
+    text_font_start = min(36 if raised else I_TEXT_FONT_MAX, text_font_max_allowed)
 
     text_font_size, wrapped_blocks = text_font_start, []
     for size in range(text_font_start, I_TEXT_FONT_MIN - 1, -1):
@@ -657,7 +658,7 @@ async def generate_story_insta(photo_path, title, content, theme="dark", reserve
 
 
 # ========== ВИДЕО-СТОРИС ==========
-def generate_video_story(video_path, title, content, rubric, highlight_words, theme, out_path, template="classic", reserve_link=True):
+def generate_video_story(video_path, title, content, rubric, highlight_words, theme, out_path, template="classic", reserve_link=True, raised=False):
     """MP4: исходный шаблон без изменений, видео только вместо фото."""
     import tempfile
     import shutil
@@ -687,14 +688,14 @@ def generate_video_story(video_path, title, content, rubric, highlight_words, th
             # исходный генератор не сообщал об ошибке фотографии.
             placeholder_path = os.path.join(td, "placeholder.png")
             Image.new("RGB", (I_PHOTO_WIDTH, I_PHOTO_HEIGHT), "#111111").save(placeholder_path)
-            original_path = _asyncio.run(generate_story_insta(placeholder_path, title, content, theme, reserve_link))
+            original_path = _asyncio.run(generate_story_insta(placeholder_path, title, content, theme, reserve_link, raised))
             try:
                 with Image.open(original_path) as im:
                     overlay = im.convert("RGBA")
             finally:
                 if os.path.exists(original_path):
                     os.remove(original_path)
-            vw, vh, top = I_PHOTO_WIDTH, I_PHOTO_HEIGHT, I_PHOTO_TOP
+            vw, vh, top = I_PHOTO_WIDTH, I_PHOTO_HEIGHT - (round(IH * 0.05) if raised else 0), I_PHOTO_TOP
         else:
             overlay = render_base_canvas(
                 title, content, rubric, highlight_words, theme,
@@ -756,7 +757,7 @@ def get_link_keyboard():
 def get_template_keyboard():
     kb = InlineKeyboardMarkup(row_width=2)
     kb.add(
-        InlineKeyboardButton("🎨 Классик", callback_data="template_classic"),
+        InlineKeyboardButton("🎨 Фидер", callback_data="template_classic"),
         InlineKeyboardButton("📸 Инста-дизайн", callback_data="template_insta"),
     )
     return kb
@@ -790,10 +791,72 @@ async def safe_remove_keyboard(message: types.Message):
 user_data = {}
 
 
+def discard_revision(user_id):
+    data = user_data.get(user_id, {})
+    if data.get("step") == "waiting_revision":
+        path = data.get("photo")
+        if path and os.path.exists(path):
+            os.remove(path)
+        user_data.pop(user_id, None)
+
+
+async def offer_revision(user_id, data):
+    token = __import__('uuid').uuid4().hex[:12]
+    data.update(step="waiting_revision", revision_token=token)
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(InlineKeyboardButton("⬆️ Поднять фото и увеличить текст", callback_data=f"rev_up_{token}"),
+           InlineKeyboardButton("✅ Оставить как есть", callback_data=f"rev_ok_{token}"))
+    await bot.send_message(user_id, "Хотите изменить оформление сторис?", reply_markup=kb)
+
+
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith("rev_"))
+async def revise_insta(cb: types.CallbackQuery):
+    uid = cb.from_user.id
+    data = user_data.get(uid, {})
+    if data.get("step") != "waiting_revision" or cb.data.split("_")[-1] != data.get("revision_token"):
+        await cb.answer("Этот вариант уже недоступен")
+        return
+    data["step"] = "rendering_revision"
+    try:
+        await cb.answer()
+    except Exception:
+        pass
+    await safe_remove_keyboard(cb.message)
+    path = data["photo"]
+    try:
+        if cb.data.startswith("rev_ok_"):
+            return
+        await bot.send_message(uid, "⏳ Переделываю сторис...")
+        for theme in ([data.get("theme", "dark")] if data.get("is_video") else ["dark", "light"]):
+            out = None
+            try:
+                if data.get("is_video"):
+                    out = f"revision_{__import__('uuid').uuid4().hex}.mp4"
+                    await asyncio.to_thread(generate_video_story, path, data["title"], data["content"], None, [], theme, out, "insta", data.get("reserve_link", True), True)
+                    with open(out, "rb") as f:
+                        await bot.send_video(uid, f, caption="⬆️ Обновлённый Инста-дизайн")
+                else:
+                    out = await generate_story_insta(path, data["title"], data["content"], theme, data.get("reserve_link", True), True)
+                    with open(out, "rb") as f:
+                        await bot.send_photo(uid, f, caption="⬆️ " + ("Чёрный фон" if theme == "dark" else "Белый фон"))
+            finally:
+                if out and os.path.exists(out):
+                    os.remove(out)
+    except Exception as exc:
+        logging.exception("Ошибка переделки")
+        await bot.send_message(uid, f"❌ Ошибка: {exc}")
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+        if user_data.get(uid) is data:
+            user_data.pop(uid, None)
+
+
 # ========== ХЕНДЛЕРЫ ==========
 @dp.message_handler(commands=['start'])
 async def start(message: types.Message):
     user_id = message.from_user.id
+    discard_revision(user_id)
     user_data[user_id] = {"step": "waiting_photo"}
     await bot.send_message(
         user_id,
@@ -808,24 +871,24 @@ async def start(message: types.Message):
 async def _download_media(message: types.Message, user_id: int):
     if message.photo:
         f = await bot.get_file(message.photo[-1].file_id)
-        p = f"temp_{user_id}.jpg"
+        p = f"temp_{user_id}_{__import__('uuid').uuid4().hex}.jpg"
         await bot.download_file(f.file_path, p)
         return p, False
     if message.document and message.document.mime_type:
         mt = message.document.mime_type
         if mt.startswith('image/'):
             f = await bot.get_file(message.document.file_id)
-            p = f"temp_{user_id}.jpg"
+            p = f"temp_{user_id}_{__import__('uuid').uuid4().hex}.jpg"
             await bot.download_file(f.file_path, p)
             return p, False
         if mt.startswith('video/'):
             f = await bot.get_file(message.document.file_id)
-            p = f"temp_{user_id}.mp4"
+            p = f"temp_{user_id}_{__import__('uuid').uuid4().hex}.mp4"
             await bot.download_file(f.file_path, p)
             return p, True
     if message.video:
         f = await bot.get_file(message.video.file_id)
-        p = f"temp_{user_id}.mp4"
+        p = f"temp_{user_id}_{__import__('uuid').uuid4().hex}.mp4"
         await bot.download_file(f.file_path, p)
         return p, True
     return None, False
@@ -834,6 +897,7 @@ async def _download_media(message: types.Message, user_id: int):
 @dp.message_handler(content_types=['photo', 'document', 'video'])
 async def handle_media(message: types.Message):
     user_id = message.from_user.id
+    discard_revision(user_id)
     is_forward = message.forward_from or message.forward_from_chat or message.forward_date
 
     if is_forward:
@@ -979,7 +1043,7 @@ async def process_template_callback(cb: types.CallbackQuery):
         example = ', '.join(title.split()[:3]) if title.split() else 'важные слова'
         await bot.send_message(
             user_id,
-            f"🎨 Шаблон: Классик\n\n"
+            f"🎨 Шаблон: Фидер\n\n"
             f"✏️ Отправь слова для выделения фиолетовым (через запятую/пробел).\n"
             f"Например: {example}\n\nЕсли не нужно — 'нет' или '-'"
         )
@@ -1011,13 +1075,13 @@ async def process_template_callback(cb: types.CallbackQuery):
         light_out = await generate_story_insta(photo_path, title, content, theme="light", reserve_link=user_data[user_id].get("reserve_link", True))
         with open(light_out, 'rb') as f:
             await bot.send_photo(chat_id=user_id, photo=f, caption="2. Белый фон")
-        for p in [photo_path, dark_out, light_out]:
+        for p in [dark_out, light_out]:
             try:
                 if p and os.path.exists(p):
                     os.remove(p)
             except Exception:
                 pass
-        user_data.pop(user_id, None)
+        await offer_revision(user_id, user_data[user_id])
 
 
 @dp.callback_query_handler(lambda c: c.data and c.data.startswith('theme_'))
@@ -1091,7 +1155,10 @@ async def process_rubric_callback(cb: types.CallbackQuery):
         await bot.send_message(user_id, "❌ Не хватает данных. /start")
         return
 
+    video_data = user_data[user_id]
+
     async def _finish_video():
+        keep_media = False
         await bot.send_message(user_id, "⏳ Обрабатываю видео (до 60 сек) — это займёт немного времени...")
         out_path = f"output_video_{user_id}_{__import__('uuid').uuid4().hex}.mp4"
         try:
@@ -1109,17 +1176,21 @@ async def process_rubric_callback(cb: types.CallbackQuery):
                                         caption=f"✅ Готово! ({'🌙' if theme == 'dark' else '☀️'} · {rubric or 'без рубрики'})"
                 )
             logging.info(f"✅ Видео отправлено пользователю {user_id}")
+            if template == "insta" and user_data.get(user_id) is video_data:
+                await offer_revision(user_id, video_data)
+                keep_media = True
         except Exception as e:
             logging.exception("❌ Video generation failed")
             await bot.send_message(user_id, f"❌ Ошибка видео: {e}")
         finally:
-            for p in [photo_path, out_path]:
+            for p in ([out_path] if keep_media else [photo_path, out_path]):
                 try:
                     if p and os.path.exists(p):
                         os.remove(p)
                 except Exception:
                     pass
-            user_data.pop(user_id, None)
+            if not keep_media and user_data.get(user_id) is video_data:
+                user_data.pop(user_id, None)
 
     if is_video:
         user_data[user_id]["step"] = "rendering_video"
@@ -1234,7 +1305,7 @@ async def process_auto_story(message: types.Message):
                     ("classic", "dark"), ("classic", "light")]
         for template, theme in variants:
             output_path = None
-            label = ("Инста" if template == "insta" else "Классик") + " · " + (
+            label = ("Инста" if template == "insta" else "Фидер") + " · " + (
                 "Чёрный фон" if theme == "dark" else "Белый фон")
             caption = f"{AUTO_STORY_MARKER} | {label}\n{title[:140]}"
             try:
