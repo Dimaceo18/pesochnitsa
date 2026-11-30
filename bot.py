@@ -14,7 +14,7 @@ import textwrap
 import hashlib
 
 # ========== КОНФИГ ==========
-BOT_VERSION = "video-stories-v19-auto-four-20261125"
+BOT_VERSION = "video-stories-v20-link-choice-20261130"
 
 API_TOKEN = os.getenv("BOT_TOKEN")
 if not API_TOKEN:
@@ -246,7 +246,7 @@ def fit_photo(photo: Image.Image, tw: int, th: int) -> Image.Image:
 
 
 # ========== РЕНДЕР СТАТИЧНОГО СЛОЯ ==========
-def render_base_canvas(title, content, rubric, highlight_words, theme, photo_path=None, transparent_top=False):
+def render_base_canvas(title, content, rubric, highlight_words, theme, photo_path=None, transparent_top=False, reserve_link=True):
     is_dark = (theme == "dark")
     bg_color = 'black' if is_dark else 'white'
     text_color = 'white' if is_dark else 'black'
@@ -353,7 +353,7 @@ def render_base_canvas(title, content, rubric, highlight_words, theme, photo_pat
     draw.rectangle([50, LINE_TOP, W - 50, LINE_TOP + LINE_HEIGHT], fill='#6C3CE1')
 
     text_y = LINE_TOP + LINE_HEIGHT + TEXT_TOP_OFFSET
-    available_text_height = H - text_y - 50
+    available_text_height = H - text_y - (50 if reserve_link else 12)
     if content and content != "Текст отсутствует":
         paragraphs = [p.strip() for p in content.split('\n\n') if p.strip()]
     else:
@@ -402,8 +402,8 @@ def render_base_canvas(title, content, rubric, highlight_words, theme, photo_pat
 
 
 # ========== СТАТИЧНЫЕ ГЕНЕРАТОРЫ ==========
-async def generate_story_classic(photo_path, title, content, rubric, highlight_words, theme="light"):
-    canvas = render_base_canvas(title, content, rubric, highlight_words, theme, photo_path)
+async def generate_story_classic(photo_path, title, content, rubric, highlight_words, theme="light", reserve_link=True):
+    canvas = render_base_canvas(title, content, rubric, highlight_words, theme, photo_path, reserve_link=reserve_link)
     out = f"output_story_classic_{theme}_{os.getpid()}_{__import__('uuid').uuid4().hex}.png"
     canvas.save(out, format='PNG')
     return out
@@ -496,7 +496,7 @@ def split_content_blocks(content: str):
     return blocks
 
 
-async def generate_story_insta(photo_path, title, content, theme="dark"):
+async def generate_story_insta(photo_path, title, content, theme="dark", reserve_link=True):
     if theme == "dark":
         bg_color, text_color, plate_color, title_text_color = 'black', 'white', 'white', 'black'
         placeholder_bg, placeholder_outline, placeholder_text = '#111111', '#333333', '#666666'
@@ -576,7 +576,7 @@ async def generate_story_insta(photo_path, title, content, theme="dark"):
 
     # ========== Основной текст с резервом 10% снизу под ссылку ==========
     text_y = cur_y + I_TEXT_TOP_GAP
-    bottom_reserve = int(IH * I_TEXT_BOTTOM_RESERVE_PCT)
+    bottom_reserve = int(IH * I_TEXT_BOTTOM_RESERVE_PCT) if reserve_link else 8
     available_h = IH - text_y - bottom_reserve
     if available_h < 60:
         available_h = 60
@@ -657,7 +657,7 @@ async def generate_story_insta(photo_path, title, content, theme="dark"):
 
 
 # ========== ВИДЕО-СТОРИС ==========
-def generate_video_story(video_path, title, content, rubric, highlight_words, theme, out_path, template="classic"):
+def generate_video_story(video_path, title, content, rubric, highlight_words, theme, out_path, template="classic", reserve_link=True):
     """MP4: исходный шаблон без изменений, видео только вместо фото."""
     import tempfile
     import shutil
@@ -687,7 +687,7 @@ def generate_video_story(video_path, title, content, rubric, highlight_words, th
             # исходный генератор не сообщал об ошибке фотографии.
             placeholder_path = os.path.join(td, "placeholder.png")
             Image.new("RGB", (I_PHOTO_WIDTH, I_PHOTO_HEIGHT), "#111111").save(placeholder_path)
-            original_path = _asyncio.run(generate_story_insta(placeholder_path, title, content, theme))
+            original_path = _asyncio.run(generate_story_insta(placeholder_path, title, content, theme, reserve_link))
             try:
                 with Image.open(original_path) as im:
                     overlay = im.convert("RGBA")
@@ -698,7 +698,7 @@ def generate_video_story(video_path, title, content, rubric, highlight_words, th
         else:
             overlay = render_base_canvas(
                 title, content, rubric, highlight_words, theme,
-                photo_path=None, transparent_top=True
+                photo_path=None, transparent_top=True, reserve_link=reserve_link
             )
             vw, vh, top = PHOTO_WIDTH, PHOTO_HEIGHT, PHOTO_TOP
 
@@ -746,6 +746,13 @@ def generate_video_story(video_path, title, content, rubric, highlight_words, th
 
 
 # ========== КЛАВИАТУРЫ ==========
+def get_link_keyboard():
+    kb = InlineKeyboardMarkup(row_width=2)
+    kb.add(InlineKeyboardButton("🔗 Со ссылкой", callback_data="link_yes"),
+           InlineKeyboardButton("📝 Без ссылки", callback_data="link_no"))
+    return kb
+
+
 def get_template_keyboard():
     kb = InlineKeyboardMarkup(row_width=2)
     kb.add(
@@ -861,12 +868,12 @@ async def handle_media(message: types.Message):
             "title": title,
             "content": content,
             "highlight_words": [],
-            "step": "waiting_template"
+            "step": "waiting_link"
         }
         await bot.send_message(
             user_id,
-            f"📝 Заголовок:\n{title}\n\n🖼 Выберите шаблон:",
-            reply_markup=get_template_keyboard()
+            f"📝 Заголовок:\n{title}\n\nОставить место для ссылки в сторис?",
+            reply_markup=get_link_keyboard()
         )
         return
 
@@ -901,9 +908,9 @@ async def handle_text(message: types.Message):
     if step == "waiting_content":
         content = normalize_lists(remove_emojis(message.text))
         user_data[user_id]["content"] = content
-        user_data[user_id]["step"] = "waiting_template"
-        await bot.send_message(user_id, "✅ Текст сохранён!\n\n🖼 Выберите шаблон:",
-                               reply_markup=get_template_keyboard())
+        user_data[user_id]["step"] = "waiting_link"
+        await bot.send_message(user_id, "✅ Текст сохранён!\n\nОставить место для ссылки в сторис?",
+                               reply_markup=get_link_keyboard())
         return
 
     if step == "waiting_highlight_words":
@@ -925,6 +932,23 @@ async def handle_text(message: types.Message):
     await bot.send_message(user_id, "❓ Не понял. /start чтобы начать заново.")
 
 
+@dp.callback_query_handler(lambda c: c.data in ("link_yes", "link_no"))
+async def process_link_callback(cb: types.CallbackQuery):
+    user_id = cb.from_user.id
+    try:
+        await cb.answer()
+    except Exception as exc:
+        if type(exc).__name__ != "InvalidQueryID":
+            raise
+    data = user_data.get(user_id)
+    if not data or data.get("step") != "waiting_link":
+        return
+    data["reserve_link"] = cb.data == "link_yes"
+    data["step"] = "waiting_template"
+    await safe_remove_keyboard(cb.message)
+    await bot.send_message(user_id, "🖼 Выберите шаблон:", reply_markup=get_template_keyboard())
+
+
 @dp.callback_query_handler(lambda c: c.data and c.data.startswith('template_'))
 async def process_template_callback(cb: types.CallbackQuery):
     user_id = cb.from_user.id
@@ -942,7 +966,7 @@ async def process_template_callback(cb: types.CallbackQuery):
     if user_id not in user_data:
         await bot.send_message(user_id, "❌ Начните заново: /start")
         return
-    if user_data[user_id].get("step") not in ["waiting_template", "waiting_title", "waiting_content"]:
+    if user_data[user_id].get("step") != "waiting_template":
         await bot.send_message(user_id, "❌ Начните заново: /start")
         return
 
@@ -981,10 +1005,10 @@ async def process_template_callback(cb: types.CallbackQuery):
             user_id,
             "⏳ Генерирую два варианта «Инста-дизайн»...\n1. Чёрный фон\n2. Белый фон"
         )
-        dark_out = await generate_story_insta(photo_path, title, content, theme="dark")
+        dark_out = await generate_story_insta(photo_path, title, content, theme="dark", reserve_link=user_data[user_id].get("reserve_link", True))
         with open(dark_out, 'rb') as f:
             await bot.send_photo(chat_id=user_id, photo=f, caption="1. Чёрный фон")
-        light_out = await generate_story_insta(photo_path, title, content, theme="light")
+        light_out = await generate_story_insta(photo_path, title, content, theme="light", reserve_link=user_data[user_id].get("reserve_link", True))
         with open(light_out, 'rb') as f:
             await bot.send_photo(chat_id=user_id, photo=f, caption="2. Белый фон")
         for p in [photo_path, dark_out, light_out]:
@@ -1061,6 +1085,7 @@ async def process_rubric_callback(cb: types.CallbackQuery):
     theme = user_data[user_id].get("theme", "light")
     template = user_data[user_id].get("template", "classic")
     is_video = user_data[user_id].get("is_video", False)
+    reserve_link = user_data[user_id].get("reserve_link", True)
 
     if not photo_path or not title:
         await bot.send_message(user_id, "❌ Не хватает данных. /start")
@@ -1074,7 +1099,7 @@ async def process_rubric_callback(cb: types.CallbackQuery):
             await loop.run_in_executor(
                 None,
                 generate_video_story,
-                photo_path, title, content, rubric, highlight_words, theme, out_path, template
+                photo_path, title, content, rubric, highlight_words, theme, out_path, template, reserve_link
             )
             logging.info(f"📤 Отправляю видео: {out_path}")
             with open(out_path, 'rb') as f:
@@ -1109,7 +1134,7 @@ async def process_rubric_callback(cb: types.CallbackQuery):
         f"{', рубрика: ' + rubric if rubric else ''})..."
     )
     try:
-        out = await generate_story_classic(photo_path, title, content, rubric, highlight_words, theme)
+        out = await generate_story_classic(photo_path, title, content, rubric, highlight_words, theme, reserve_link=reserve_link)
         with open(out, 'rb') as f:
             await bot.send_photo(chat_id=user_id, photo=f, caption="✅ Готово!")
         for p in [photo_path, out]:
