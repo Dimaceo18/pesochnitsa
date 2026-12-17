@@ -14,7 +14,7 @@ import textwrap
 import hashlib
 
 # ========== КОНФИГ ==========
-BOT_VERSION = "video-stories-v21-auto-news-no-link-20261130"
+BOT_VERSION = "video-stories-v22-post-design"
 
 API_TOKEN = os.getenv("BOT_TOKEN")
 if not API_TOKEN:
@@ -793,7 +793,7 @@ user_data = {}
 
 def discard_revision(user_id):
     data = user_data.get(user_id, {})
-    if data.get("step") == "waiting_revision":
+    if data.get("step") in ("waiting_revision", "post_template", "post_position", "post_lines", "post_highlight"):
         path = data.get("photo")
         if path and os.path.exists(path):
             os.remove(path)
@@ -850,6 +850,124 @@ async def revise_insta(cb: types.CallbackQuery):
             os.remove(path)
         if user_data.get(uid) is data:
             user_data.pop(uid, None)
+
+
+
+# ========== ОФОРМЛЕНИЕ ПОСТОВ ==========
+import post_templates as posts
+import tempfile
+import shutil
+from io import BytesIO
+
+POST_LABELS = {"MN":"МН", "CHP":"ЧП ВМ", "AM":"АМ", "ADS3":"3 для рекламы", "FDR":"Пост ФДР"}
+
+def get_mode_keyboard():
+    kb = InlineKeyboardMarkup(row_width=2)
+    kb.add(InlineKeyboardButton("📱 Создать сторис", callback_data="postmode:story"), InlineKeyboardButton("📝 Оформить пост", callback_data="postmode:post"))
+    return kb
+
+def post_menu():
+    kb = InlineKeyboardMarkup(row_width=1)
+    for key,label in POST_LABELS.items():
+        kb.add(InlineKeyboardButton(label, callback_data="posttpl:"+key))
+    kb.add(InlineKeyboardButton("❌ Завершить", callback_data="postdone"))
+    return kb
+
+def post_choices(prefix, options):
+    kb=InlineKeyboardMarkup(row_width=2)
+    for key,label in options:
+        kb.insert(InlineKeyboardButton(label, callback_data=prefix+key))
+    return kb
+
+def render_post_video(path, title, tpl, pos, am_lines, highlight, output):
+    try:
+        import imageio_ffmpeg
+        ff = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        ff = shutil.which("ffmpeg")
+    if not ff: raise RuntimeError("FFmpeg не найден")
+    # Recover exact text/gradient layer from black and white renders; AM blur is applied to video separately.
+    def card(color):
+        buf=BytesIO(); Image.new("RGB", (720,900),color).save(buf,"PNG")
+        return Image.open(posts.render(buf.getvalue(),title,tpl,pos,am_lines,highlight)).convert("RGB")
+    from PIL import ImageChops
+    black,white=card("black"),card("white")
+    diff=ImageChops.subtract(white,black).convert("L")
+    alpha=ImageChops.invert(diff)
+    layer=Image.new("RGBA",black.size)
+    layer.putdata([(min(255,round(r*255/a)),min(255,round(g*255/a)),min(255,round(b*255/a)),a) if a else (0,0,0,0) for (r,g,b),a in zip(black.getdata(),alpha.getdata())])
+    with tempfile.TemporaryDirectory() as td:
+        png=os.path.join(td,"overlay.png"); layer.save(png)
+        filt="[0:v]scale=720:900:force_original_aspect_ratio=increase,crop=720:900,setsar=1,fps=25[v];"
+        if tpl=="AM":
+            filt+="[v]split[a][b];[b]crop=720:180:0:0,gblur=sigma=18[blur];[a][blur]overlay=0:0[v2];"
+            source="v2"
+        else: source="v"
+        filt+=f"[{source}][1:v]overlay=0:0,format=yuv420p[out]"
+        subprocess.run([ff,"-y","-nostdin","-loglevel","error","-filter_complex_threads","1","-i",path,"-i",png,"-filter_complex",filt,"-map","[out]","-map","0:a?","-t","60","-c:v","libx264","-preset","veryfast","-crf","23","-threads","2","-c:a","aac","-movflags","+faststart",output],check=True,timeout=240,capture_output=True)
+
+async def post_render(uid,data):
+    data["step"]="post_rendering"
+    await bot.send_message(uid,"⏳ Оформляю пост...")
+    try:
+        variants=["MN","CHP","AM"] if data["post_tpl"]=="ADS3" else [data["post_tpl"]]
+        for tpl in variants:
+            with tempfile.TemporaryDirectory() as td:
+                args=(data["title"],tpl,data.get("post_pos","top"),data.get("am_lines",3),data.get("post_highlight",""))
+                if data.get("is_video"):
+                    out=os.path.join(td,"post.mp4")
+                    await asyncio.to_thread(render_post_video,data["photo"],*args,out)
+                    with open(out,"rb") as f: await bot.send_video(uid,f,caption=POST_LABELS[tpl],supports_streaming=True)
+                else:
+                    with open(data["photo"],"rb") as f: raw=f.read()
+                    result=await asyncio.to_thread(posts.render,raw,*args)
+                    await bot.send_photo(uid,result,caption=POST_LABELS[tpl])
+        text=data["title"]+"\n\n"+data.get("content","")
+        if data.get("content")=="Текст отсутствует": text=data["title"]
+        for i in range(0,len(text),4000): await bot.send_message(uid,text[i:i+4000])
+    except Exception as exc:
+        logging.exception("Post render failed")
+        await bot.send_message(uid,"❌ Ошибка оформления: "+str(exc)[:500])
+    finally:
+        if user_data.get(uid) is data:
+            data["step"]="post_template"
+            await bot.send_message(uid,"Выберите другой шаблон или завершите:",reply_markup=post_menu())
+
+@dp.callback_query_handler(lambda c: c.data and c.data.startswith("post"))
+async def post_callback(cb):
+    uid=cb.from_user.id; data=user_data.get(uid,{})
+    try: await cb.answer()
+    except Exception: pass
+    action=cb.data
+    step=data.get("step")
+    if action.startswith("postmode:") and step=="waiting_link":
+        await safe_remove_keyboard(cb.message)
+        if action.endswith(":story"):
+            await bot.send_message(uid,"Оставить место для ссылки?",reply_markup=get_link_keyboard()); return
+        data["step"]="post_template"
+        await bot.send_message(uid,"Выберите шаблон поста:",reply_markup=post_menu()); return
+    if action=="postdone" and step=="post_template":
+        await safe_remove_keyboard(cb.message)
+        if os.path.exists(data["photo"]): os.remove(data["photo"])
+        user_data.pop(uid,None); await bot.send_message(uid,"✅ Готово. Отправьте новый пост."); return
+    if action.startswith("posttpl:") and step=="post_template":
+        tpl=action.split(":")[1]
+        if tpl not in POST_LABELS: return
+        data.update(post_tpl=tpl,post_pos="top",am_lines=3,post_highlight="")
+        await safe_remove_keyboard(cb.message)
+        if tpl in ("MN","CHP","ADS3"):
+            data["step"]="post_position"; await bot.send_message(uid,"Расположение заголовка:",reply_markup=post_choices("postpos:",[("top","⬆️ Сверху"),("bottom","⬇️ Снизу")]))
+        elif tpl=="AM":
+            data["step"]="post_lines"; await bot.send_message(uid,"Количество строк:",reply_markup=post_choices("postlines:",[("3","3 строки"),("4","4 строки")]))
+        else:
+            data["step"]="post_highlight"; await bot.send_message(uid,"Введите слова для выделения фиолетовым или - без выделения.")
+        return
+    if action.startswith("postpos:") and step=="post_position": data["post_pos"]=action.split(":")[1]
+    elif action.startswith("postlines:") and step=="post_lines": data["am_lines"]=int(action.split(":")[1])
+    else: return
+    await safe_remove_keyboard(cb.message)
+    data["step"]="post_rendering"
+    task=asyncio.create_task(post_render(uid,data)); app_video_tasks.add(task); task.add_done_callback(app_video_tasks.discard)
 
 
 # ========== ХЕНДЛЕРЫ ==========
@@ -936,8 +1054,8 @@ async def handle_media(message: types.Message):
         }
         await bot.send_message(
             user_id,
-            f"📝 Заголовок:\n{title}\n\nОставить место для ссылки в сторис?",
-            reply_markup=get_link_keyboard()
+            f"📝 Заголовок:\n{title}\n\nЧто создать?",
+            reply_markup=get_mode_keyboard()
         )
         return
 
@@ -963,6 +1081,12 @@ async def handle_text(message: types.Message):
 
     step = user_data[user_id].get("step", "")
 
+    if step == "post_highlight":
+        user_data[user_id]["post_highlight"] = "" if message.text.strip() == "-" else message.text.strip()
+        data=user_data[user_id]; data["step"]="post_rendering"
+        task=asyncio.create_task(post_render(user_id,data)); app_video_tasks.add(task); task.add_done_callback(app_video_tasks.discard)
+        return
+
     if step == "waiting_title":
         user_data[user_id]["title"] = remove_emojis(message.text)
         user_data[user_id]["step"] = "waiting_content"
@@ -973,8 +1097,8 @@ async def handle_text(message: types.Message):
         content = normalize_lists(remove_emojis(message.text))
         user_data[user_id]["content"] = content
         user_data[user_id]["step"] = "waiting_link"
-        await bot.send_message(user_id, "✅ Текст сохранён!\n\nОставить место для ссылки в сторис?",
-                               reply_markup=get_link_keyboard())
+        await bot.send_message(user_id, "✅ Текст сохранён!\n\nЧто создать?",
+                               reply_markup=get_mode_keyboard())
         return
 
     if step == "waiting_highlight_words":
