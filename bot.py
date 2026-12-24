@@ -1109,9 +1109,9 @@ async def render_both_stories(user_id, data):
     path = data["photo"]
     keep_media = False
     try:
-        await bot.send_message(user_id, "⏳ Создаю сторис: Фидер и Инста, белый фон...")
+        await bot.send_message(user_id, "⏳ Создаю сторис: Инста и Фидер, белый фон...")
         insta_sent = False
-        for template, label in (("classic", "Фидер"), ("insta", "Инста")):
+        for template, label in (("insta", "Инста"), ("classic", "Фидер")):
             out = None
             try:
                 reserve = data.get("reserve_link", True)
