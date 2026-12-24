@@ -14,7 +14,7 @@ import textwrap
 import hashlib
 
 # ========== КОНФИГ ==========
-BOT_VERSION = "video-stories-v22-post-design"
+BOT_VERSION = "video-stories-v23-white-dual"
 
 API_TOKEN = os.getenv("BOT_TOKEN")
 if not API_TOKEN:
@@ -827,7 +827,7 @@ async def revise_insta(cb: types.CallbackQuery):
         if cb.data.startswith("rev_ok_"):
             return
         await bot.send_message(uid, "⏳ Переделываю сторис...")
-        for theme in ([data.get("theme", "dark")] if data.get("is_video") else ["dark", "light"]):
+        for theme in ["light"]:
             out = None
             try:
                 if data.get("is_video"):
@@ -863,7 +863,7 @@ POST_LABELS = {"MN":"МН", "CHP":"ЧП ВМ", "AM":"АМ", "ADS3":"3 для р�
 
 def get_mode_keyboard():
     kb = InlineKeyboardMarkup(row_width=2)
-    kb.add(InlineKeyboardButton("📱 Создать сторис", callback_data="postmode:story"), InlineKeyboardButton("📝 Оформить пост", callback_data="postmode:post"))
+    kb.add(InlineKeyboardButton("📝 Оформить пост", callback_data="postmode:post"), InlineKeyboardButton("📱 Сделать сторис", callback_data="postmode:story"))
     return kb
 
 def post_menu():
@@ -943,6 +943,7 @@ async def post_callback(cb):
     if action.startswith("postmode:") and step=="waiting_link":
         await safe_remove_keyboard(cb.message)
         if action.endswith(":story"):
+            data["step"] = "waiting_story_link"
             await bot.send_message(uid,"Оставить место для ссылки?",reply_markup=get_link_keyboard()); return
         data["step"]="post_template"
         await bot.send_message(uid,"Выберите шаблон поста:",reply_markup=post_menu()); return
@@ -1101,23 +1102,48 @@ async def handle_text(message: types.Message):
                                reply_markup=get_mode_keyboard())
         return
 
-    if step == "waiting_highlight_words":
-        text = message.text.strip()
-        if text.lower() in ['нет', '-', 'без', 'none', 'skip', 'не надо']:
-            user_data[user_id]["highlight_words"] = []
-        else:
-            parts = text.split(',') if ',' in text else text.split()
-            user_data[user_id]["highlight_words"] = [w.strip() for w in parts if len(w.strip()) > 2]
-        user_data[user_id]["step"] = "waiting_theme"
-        hl = ', '.join(user_data[user_id]['highlight_words']) or 'Нет'
-        await bot.send_message(
-            user_id,
-            f"✅ Слова сохранены!\nВыделенные: {hl}\n\n🎨 Выберите тему:",
-            reply_markup=get_theme_keyboard()
-        )
-        return
-
     await bot.send_message(user_id, "❓ Не понял. /start чтобы начать заново.")
+
+
+async def render_both_stories(user_id, data):
+    path = data["photo"]
+    keep_media = False
+    try:
+        await bot.send_message(user_id, "⏳ Создаю сторис: Фидер и Инста, белый фон...")
+        insta_sent = False
+        for template, label in (("classic", "Фидер"), ("insta", "Инста")):
+            out = None
+            try:
+                reserve = data.get("reserve_link", True)
+                if data.get("is_video"):
+                    out = f"story_{__import__('uuid').uuid4().hex}.mp4"
+                    await asyncio.to_thread(generate_video_story, path, data["title"], data["content"], "НОВОСТИ" if template == "classic" else None, [], "light", out, template, reserve)
+                    with open(out, "rb") as f:
+                        await bot.send_video(user_id, f, caption=label + " · Белый фон", supports_streaming=True)
+                else:
+                    if template == "classic":
+                        out = await asyncio.to_thread(lambda: asyncio.run(generate_story_classic(path, data["title"], data["content"], "НОВОСТИ", [], "light", reserve)))
+                    else:
+                        out = await asyncio.to_thread(lambda: asyncio.run(generate_story_insta(path, data["title"], data["content"], "light", reserve)))
+                    with open(out, "rb") as f:
+                        await bot.send_photo(user_id, f, caption=label + " · Белый фон")
+                if template == "insta":
+                    insta_sent = True
+            except Exception as exc:
+                logging.exception("Ошибка сторис %s", label)
+                await bot.send_message(user_id, f"❌ {label}: {str(exc)[:500]}")
+            finally:
+                if out and os.path.exists(out):
+                    os.remove(out)
+        if insta_sent and user_data.get(user_id) is data:
+            await offer_revision(user_id, data)
+            keep_media = True
+    finally:
+        if not keep_media:
+            if os.path.exists(path):
+                os.remove(path)
+            if user_data.get(user_id) is data:
+                user_data.pop(user_id, None)
 
 
 @dp.callback_query_handler(lambda c: c.data in ("link_yes", "link_no"))
@@ -1129,220 +1155,13 @@ async def process_link_callback(cb: types.CallbackQuery):
         if type(exc).__name__ != "InvalidQueryID":
             raise
     data = user_data.get(user_id)
-    if not data or data.get("step") != "waiting_link":
+    if not data or data.get("step") != "waiting_story_link":
         return
-    data["reserve_link"] = cb.data == "link_yes"
-    data["step"] = "waiting_template"
+    data.update(reserve_link=cb.data == "link_yes", step="rendering_stories", theme="light")
     await safe_remove_keyboard(cb.message)
-    await bot.send_message(user_id, "🖼 Выберите шаблон:", reply_markup=get_template_keyboard())
-
-
-@dp.callback_query_handler(lambda c: c.data and c.data.startswith('template_'))
-async def process_template_callback(cb: types.CallbackQuery):
-    user_id = cb.from_user.id
-    logging.info(f"🔘 template callback: {cb.data} от {user_id}")
-    template = "insta" if cb.data == "template_insta" else "classic"
-    try:
-        await cb.answer()
-    except Exception as exc:
-        # После рестарта Telegram может повторно доставить старый callback.
-        # Просроченный ответ не должен прерывать генерацию сторис.
-        if type(exc).__name__ != "InvalidQueryID":
-            raise
-        logging.warning("⚠️ Просроченный callback, продолжаю: %s", cb.data)
-
-    if user_id not in user_data:
-        await bot.send_message(user_id, "❌ Начните заново: /start")
-        return
-    if user_data[user_id].get("step") != "waiting_template":
-        await bot.send_message(user_id, "❌ Начните заново: /start")
-        return
-
-    user_data[user_id]["template"] = template
-    await safe_remove_keyboard(cb.message)
-
-    if template == "classic":
-        user_data[user_id]["step"] = "waiting_highlight_words"
-        title = user_data[user_id].get("title", "") or ""
-        example = ', '.join(title.split()[:3]) if title.split() else 'важные слова'
-        await bot.send_message(
-            user_id,
-            f"🎨 Шаблон: Фидер\n\n"
-            f"✏️ Отправь слова для выделения фиолетовым (через запятую/пробел).\n"
-            f"Например: {example}\n\nЕсли не нужно — 'нет' или '-'"
-        )
-    else:
-        if user_data[user_id].get("is_video"):
-            user_data[user_id]["step"] = "waiting_theme"
-            await bot.send_message(
-                user_id,
-                "📸 Шаблон: Инста-дизайн (видео).\n\n🎨 Выберите тему:",
-                reply_markup=get_theme_keyboard()
-            )
-            return
-
-        user_data[user_id]["step"] = "waiting_generation"
-        photo_path = user_data[user_id].get("photo")
-        title = user_data[user_id].get("title")
-        content = user_data[user_id].get("content")
-        if not photo_path or not title:
-            await bot.send_message(user_id, "❌ Не хватает данных. /start")
-            return
-
-        await bot.send_message(
-            user_id,
-            "⏳ Генерирую два варианта «Инста-дизайн»...\n1. Чёрный фон\n2. Белый фон"
-        )
-        dark_out = await generate_story_insta(photo_path, title, content, theme="dark", reserve_link=user_data[user_id].get("reserve_link", True))
-        with open(dark_out, 'rb') as f:
-            await bot.send_photo(chat_id=user_id, photo=f, caption="1. Чёрный фон")
-        light_out = await generate_story_insta(photo_path, title, content, theme="light", reserve_link=user_data[user_id].get("reserve_link", True))
-        with open(light_out, 'rb') as f:
-            await bot.send_photo(chat_id=user_id, photo=f, caption="2. Белый фон")
-        for p in [dark_out, light_out]:
-            try:
-                if p and os.path.exists(p):
-                    os.remove(p)
-            except Exception:
-                pass
-        await offer_revision(user_id, user_data[user_id])
-
-
-@dp.callback_query_handler(lambda c: c.data and c.data.startswith('theme_'))
-async def process_theme_callback(cb: types.CallbackQuery):
-    user_id = cb.from_user.id
-    logging.info(f"🔘 theme callback: {cb.data} от {user_id}")
-    theme = "dark" if cb.data == "theme_dark" else "light"
-    try:
-        await cb.answer()
-    except Exception as exc:
-        # После рестарта Telegram может повторно доставить старый callback.
-        # Просроченный ответ не должен прерывать генерацию сторис.
-        if type(exc).__name__ != "InvalidQueryID":
-            raise
-        logging.warning("⚠️ Просроченный callback, продолжаю: %s", cb.data)
-
-    if user_id not in user_data:
-        await bot.send_message(user_id, "❌ /start")
-        return
-    if user_data[user_id].get("step") not in ["waiting_theme", "waiting_highlight_words"]:
-        await bot.send_message(user_id, "❌ /start")
-        return
-
-    user_data[user_id]["theme"] = theme
-    user_data[user_id]["step"] = "waiting_rubric"
-    await safe_remove_keyboard(cb.message)
-
-    await bot.send_message(
-        user_id,
-        f"🎨 Тема: {'🌙 Тёмная' if theme == 'dark' else '☀️ Светлая'}\n\n"
-        f"📌 Выберите рубрику:",
-        reply_markup=get_rubric_keyboard()
-    )
-
-
-@dp.callback_query_handler(lambda c: c.data and c.data.startswith('rubric_'))
-async def process_rubric_callback(cb: types.CallbackQuery):
-    user_id = cb.from_user.id
-    logging.info(f"🔘 rubric callback: {cb.data} от {user_id}")
-    raw = cb.data.replace('rubric_', '')
-    rubric = None if raw == 'none' else raw
-    try:
-        await cb.answer()
-    except Exception as exc:
-        # После рестарта Telegram может повторно доставить старый callback.
-        # Просроченный ответ не должен прерывать генерацию сторис.
-        if type(exc).__name__ != "InvalidQueryID":
-            raise
-        logging.warning("⚠️ Просроченный callback, продолжаю: %s", cb.data)
-
-    if user_id not in user_data:
-        await bot.send_message(user_id, "❌ /start")
-        return
-    if user_data[user_id].get("step") not in ["waiting_rubric", "waiting_theme"]:
-        await bot.send_message(user_id, "❌ /start")
-        return
-
-    user_data[user_id]["rubric"] = rubric
-    await safe_remove_keyboard(cb.message)
-
-    photo_path = user_data[user_id].get("photo")
-    title = user_data[user_id].get("title")
-    content = user_data[user_id].get("content")
-    highlight_words = user_data[user_id].get("highlight_words", [])
-    theme = user_data[user_id].get("theme", "light")
-    template = user_data[user_id].get("template", "classic")
-    is_video = user_data[user_id].get("is_video", False)
-    reserve_link = user_data[user_id].get("reserve_link", True)
-
-    if not photo_path or not title:
-        await bot.send_message(user_id, "❌ Не хватает данных. /start")
-        return
-
-    video_data = user_data[user_id]
-
-    async def _finish_video():
-        keep_media = False
-        await bot.send_message(user_id, "⏳ Обрабатываю видео (до 60 сек) — это займёт немного времени...")
-        out_path = f"output_video_{user_id}_{__import__('uuid').uuid4().hex}.mp4"
-        try:
-            loop = asyncio.get_event_loop()
-            await loop.run_in_executor(
-                None,
-                generate_video_story,
-                photo_path, title, content, rubric, highlight_words, theme, out_path, template, reserve_link
-            )
-            logging.info(f"📤 Отправляю видео: {out_path}")
-            with open(out_path, 'rb') as f:
-                await bot.send_video(
-                    chat_id=user_id,
-                    video=f,
-                                        caption=f"✅ Готово! ({'🌙' if theme == 'dark' else '☀️'} · {rubric or 'без рубрики'})"
-                )
-            logging.info(f"✅ Видео отправлено пользователю {user_id}")
-            if template == "insta" and user_data.get(user_id) is video_data:
-                await offer_revision(user_id, video_data)
-                keep_media = True
-        except Exception as e:
-            logging.exception("❌ Video generation failed")
-            await bot.send_message(user_id, f"❌ Ошибка видео: {e}")
-        finally:
-            for p in ([out_path] if keep_media else [photo_path, out_path]):
-                try:
-                    if p and os.path.exists(p):
-                        os.remove(p)
-                except Exception:
-                    pass
-            if not keep_media and user_data.get(user_id) is video_data:
-                user_data.pop(user_id, None)
-
-    if is_video:
-        user_data[user_id]["step"] = "rendering_video"
-        task = asyncio.create_task(_finish_video())
-        app_video_tasks.add(task)
-        task.add_done_callback(app_video_tasks.discard)
-        return
-
-    await bot.send_message(
-        user_id,
-        f"⏳ Генерирую сторис (🎨 {'тёмная' if theme == 'dark' else 'светлая'}"
-        f"{', рубрика: ' + rubric if rubric else ''})..."
-    )
-    try:
-        out = await generate_story_classic(photo_path, title, content, rubric, highlight_words, theme, reserve_link=reserve_link)
-        with open(out, 'rb') as f:
-            await bot.send_photo(chat_id=user_id, photo=f, caption="✅ Готово!")
-        for p in [photo_path, out]:
-            try:
-                if p and os.path.exists(p):
-                    os.remove(p)
-            except Exception:
-                pass
-    except Exception as e:
-        logging.exception("❌ Photo generation failed")
-        await bot.send_message(user_id, f"❌ Ошибка: {e}")
-    finally:
-        user_data.pop(user_id, None)
+    task = asyncio.create_task(render_both_stories(user_id, data))
+    app_video_tasks.add(task)
+    task.add_done_callback(app_video_tasks.discard)
 
 
 # ========== АВТОМАТИЧЕСКАЯ СТОРИС ИЗ ПОСТА КАНАЛА ==========
